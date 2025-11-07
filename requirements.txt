@@ -1,0 +1,19 @@
+# Core dependencies
+python-dotenv==1.0.0
+
+# AI providers (install the one you're using)
+anthropic>=0.18.0
+openai>=1.12.0
+google-generativeai>=0.3.0
+
+# Google Drive support (optional, only if using --drive option)
+google-auth-oauthlib==1.2.0
+google-auth-httplib2==0.2.0
+google-api-python-client==2.149.0
+
+# Document format support (optional)
+PyPDF2>=3.0.0          # For PDF files
+python-docx>=0.8.11    # For Word documents (.doc, .docx)
+
+# Utility libraries
+rich==13.7.0           # For better CLI output (optional)
