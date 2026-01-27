@@ -66,8 +66,23 @@ python3 writing_style_analyzer.py --local ~/Documents/MyArticles
 
 **Analyze Google Drive folder:**
 ```bash
-python3 writing_style_analyzer.py --drive YOUR_FOLDER_ID
+python3 writing_style_analyzer.py --drive YOUR_INPUT_FOLDER_ID
 ```
+
+**Analyze Drive and upload outputs back to Drive:**
+```bash
+python3 writing_style_analyzer.py --drive YOUR_INPUT_FOLDER_ID --drive-output YOUR_OUTPUT_FOLDER_ID
+```
+
+**Focus on a specific speaker in the Transcript section:**
+```bash
+python3 writing_style_analyzer.py \
+    --drive YOUR_INPUT_FOLDER_ID \
+    --drive-output YOUR_OUTPUT_FOLDER_ID \
+    --speaker "Stephen Sklarew"
+```
+
+Only content under a “Transcript” heading is analyzed, and lines are filtered to those attributed to the named speaker.
 
 ### 4. Use the Output
 

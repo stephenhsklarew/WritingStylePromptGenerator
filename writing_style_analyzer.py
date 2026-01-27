@@ -8,8 +8,9 @@ import os
 import sys
 import json
 import argparse
+import re
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Any
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -17,15 +18,17 @@ load_dotenv()
 
 
 class WritingStyleAnalyzer:
-    def __init__(self, output_dir: str = None):
+    def __init__(self, output_dir: str = None, speaker_name: Optional[str] = None):
         """Initialize the analyzer with output directory"""
         self.output_dir = Path(output_dir) if output_dir else Path.cwd() / "output"
-        self.output_dir.mkdir(exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # Initialize AI client
         self.provider = os.getenv('AI_PROVIDER', 'openai').lower()
         self.model = self._get_model()
         self._init_ai_client()
+
+        self.speaker_name = speaker_name.strip() if speaker_name else None
 
         print(f"✓ Initialized with {self.provider}/{self.model}")
         print(f"✓ Output directory: {self.output_dir}")
@@ -139,38 +142,447 @@ class WritingStyleAnalyzer:
             return None
 
     def read_google_drive_documents(self, folder_id: str) -> List[Dict]:
-        """Read documents from Google Drive"""
+        """Read documents from Google Drive."""
         try:
-            # Import Google Drive client from Blog Idea Generator
-            sys.path.insert(0, str(Path(__file__).parent.parent / "Blog idea generator"))
-            from google_drive_client import GoogleDriveClient
-            from google_docs_client import GoogleDocsClient
+            from googleapiclient.discovery import build
+        except ImportError as exc:
+            raise RuntimeError(
+                "Google API client libraries are not installed. Please run "
+                "`pip install -r requirements.txt` to enable --drive support."
+            ) from exc
 
-            # Initialize clients
-            drive_client = GoogleDriveClient(folder_id=folder_id)
-            docs_client = GoogleDocsClient()
+        try:
+            creds = self._get_google_credentials()
+        except Exception as exc:
+            raise RuntimeError(f"Failed to authenticate with Google APIs: {exc}")
 
-            # Get all documents
-            print("Scanning Google Drive folder...")
-            drive_docs = drive_client.get_documents_recursive()
+        drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        docs_service = build("docs", "v1", credentials=creds, cache_discovery=False)
 
-            documents = []
-            for doc in drive_docs:
-                print(f"  → Reading: {doc['name']}")
-                content = docs_client.get_plain_document_content(doc['id'])
-                if content:
-                    documents.append({
-                        'name': doc['name'],
-                        'path': f"https://docs.google.com/document/d/{doc['id']}/edit",
-                        'content': content,
-                        'size': len(content.split())
-                    })
+        print("Scanning Google Drive folder...")
 
-            print(f"✓ Read {len(documents)} documents from Google Drive")
-            return documents
+        documents: List[Dict[str, Any]] = []
+        visited_folders: set[str] = set()
 
-        except Exception as e:
-            raise RuntimeError(f"Failed to read Google Drive documents: {e}")
+        def walk_folder(current_folder_id: str) -> None:
+            if current_folder_id in visited_folders:
+                return
+            visited_folders.add(current_folder_id)
+
+            page_token = None
+            query = f"'{current_folder_id}' in parents and trashed = false"
+
+            while True:
+                response = (
+                    drive_service.files()
+                    .list(
+                        q=query,
+                        fields="nextPageToken, files(id, name, mimeType)",
+                        pageToken=page_token,
+                    )
+                    .execute()
+                )
+
+                for file in response.get("files", []):
+                    file_id = file.get("id")
+                    file_name = file.get("name", "Untitled")
+                    mime_type = file.get("mimeType")
+
+                    if mime_type == "application/vnd.google-apps.folder":
+                        walk_folder(file_id)
+                        continue
+
+                    if mime_type != "application/vnd.google-apps.document":
+                        continue  # Skip non-Google Doc files
+
+                    print(f"  → Reading: {file_name}")
+                    content = self._get_google_doc_content(docs_service, file_id)
+                    if not content:
+                        if self.speaker_name:
+                            reason = f"Transcript lines for '{self.speaker_name}'"
+                        else:
+                            reason = "Transcript content"
+                        print(f"    ⚠️ Skipping: no {reason} found")
+                        continue
+
+                    documents.append(
+                        {
+                            "name": file_name,
+                            "path": f"https://docs.google.com/document/d/{file_id}/edit",
+                            "content": content,
+                            "size": len(content.split()),
+                        }
+                    )
+
+                page_token = response.get("nextPageToken")
+                if not page_token:
+                    break
+
+        walk_folder(folder_id)
+
+        print(f"✓ Read {len(documents)} documents from Google Drive")
+        return documents
+
+    def _get_google_credentials(self):
+        """Authenticate with Google APIs using OAuth credentials."""
+        try:
+            from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+            from google_auth_oauthlib.flow import InstalledAppFlow
+        except ImportError as exc:
+            raise RuntimeError(
+                "Google auth libraries are not installed. Please run "
+                "`pip install -r requirements.txt` to enable --drive support."
+            ) from exc
+
+        scopes = [
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/documents.readonly",
+        ]
+
+        creds = None
+        token_path = Path("token.json")
+        legacy_token_path = Path("token.pickle")
+
+        if token_path.exists():
+            creds = Credentials.from_authorized_user_file(token_path, scopes)
+        elif legacy_token_path.exists():
+            import pickle
+
+            with open(legacy_token_path, "rb") as token_file:
+                creds = pickle.load(token_file)
+
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+
+        if not creds or not creds.valid:
+            credentials_path = Path("credentials.json")
+            if not credentials_path.exists():
+                raise FileNotFoundError(
+                    "credentials.json not found. Follow the README Google Drive setup "
+                    "steps to download your OAuth client credentials."
+                )
+
+            flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), scopes)
+            creds = flow.run_local_server(port=0)
+
+        # Persist refreshed credentials for future runs (prefer token.json format)
+        try:
+            token_path.write_text(creds.to_json())
+        except Exception:
+            pass
+
+        return creds
+
+    def _get_google_doc_content(self, docs_service, document_id: str) -> str:
+        """Fetch plain text content from a Google Doc.
+
+        Gemini meeting-notes documents use the Google Docs *tabs* feature:
+        the summary lives in the first tab while the verbatim transcript is
+        in a separate tab typically named "Transcript".  We request all tabs
+        via ``includeTabsContent=true`` and look for the transcript tab first.
+        If the document has no tabs (or no transcript tab), we fall back to
+        the main body.
+        """
+        debug = os.getenv("DEBUG_TRANSCRIPT", "").lower() in ("1", "true", "yes")
+
+        document = (
+            docs_service.documents()
+            .get(documentId=document_id, includeTabsContent=True)
+            .execute()
+        )
+
+        # --- Try to find a "Transcript" tab ---
+        tabs = document.get("tabs", [])
+        transcript_body = None
+
+        def _search_tabs(tab_list: List[Dict]) -> Optional[Dict]:
+            """Recursively search tabs (and child tabs) for one named 'Transcript'."""
+            for tab in tab_list:
+                tab_props = tab.get("tabProperties", {})
+                title = tab_props.get("title", "")
+                if debug:
+                    print(f"    [DEBUG] Found tab: {title!r}")
+                if "transcript" in title.lower():
+                    return tab.get("documentTab", {}).get("body", {})
+                # Check nested child tabs
+                child_result = _search_tabs(tab.get("childTabs", []))
+                if child_result is not None:
+                    return child_result
+            return None
+
+        if tabs:
+            transcript_body = _search_tabs(tabs)
+
+        if transcript_body:
+            if debug:
+                print("    [DEBUG] Using content from 'Transcript' tab")
+            content = self._extract_transcript_text(transcript_body.get("content", []))
+        else:
+            # Fallback: use the main document body (first tab / legacy)
+            if debug:
+                print("    [DEBUG] No 'Transcript' tab found — using main body")
+            body = document.get("body", {})
+            content = self._extract_transcript_text(body.get("content", []))
+
+        return content.strip()
+
+    def _extract_structural_text(self, elements: List[Dict[str, Any]]) -> str:
+        """Recursively extract text from Google Docs structural elements.
+
+        Table cells are separated by a tab character within each row so that
+        downstream transcript parsing can distinguish cell boundaries.
+        """
+        text_parts: List[str] = []
+
+        for value in elements:
+            if "paragraph" in value:
+                for elem in value["paragraph"].get("elements", []):
+                    text_run = elem.get("textRun")
+                    if text_run and text_run.get("content"):
+                        text_parts.append(text_run["content"])
+            elif "table" in value:
+                for row in value["table"].get("tableRows", []):
+                    cells = row.get("tableCells", [])
+                    cell_texts = [
+                        self._extract_structural_text(cell.get("content", [])).strip()
+                        for cell in cells
+                    ]
+                    text_parts.append("\t".join(cell_texts) + "\n")
+            elif "sectionBreak" in value:
+                text_parts.append("\n")
+
+        return "".join(text_parts)
+
+    def _extract_transcript_text(self, elements: List[Dict[str, Any]]) -> str:
+        """Extract text from a Google Doc, optionally filtered by speaker.
+
+        Supports two document formats:
+
+        1. **Transcript-style** – contains a "Transcript" heading with
+           speaker-labelled lines (table rows, ``Speaker: text``, etc.).
+        2. **Summary-style** (Gemini meeting notes) – no transcript heading;
+           the document contains AI-generated summaries that *mention* the
+           speaker by name.  In this mode every paragraph that references
+           the speaker is included.
+        """
+
+        full_text = self._extract_structural_text(elements)
+        if not full_text:
+            return ""
+
+        debug = os.getenv("DEBUG_TRANSCRIPT", "").lower() in ("1", "true", "yes")
+
+        lines = [ln.strip() for ln in full_text.splitlines()]
+        speaker = self.speaker_name
+        speaker_lower = speaker.lower() if speaker else None
+
+        # --- Try to locate a "Transcript" section ---
+        start_idx = None
+        for idx, line in enumerate(lines):
+            if "transcript" in line.lower():
+                start_idx = idx + 1
+                break
+
+        if start_idx is not None:
+            # ---- Transcript-style document ----
+            end_markers = [
+                "notes",
+                "note",
+                "action items",
+                "action-item",
+                "summary",
+                "highlights",
+                "resources",
+            ]
+
+            end_idx = len(lines)
+            for idx in range(start_idx, len(lines)):
+                lower = lines[idx].lower()
+                if any(lower.startswith(marker) for marker in end_markers):
+                    end_idx = idx
+                    break
+
+            working_lines = [ln for ln in lines[start_idx:end_idx] if ln]
+            result = self._parse_transcript_lines(working_lines, speaker, speaker_lower, debug)
+            if result:
+                return result
+            # Fall through to summary mode if transcript section yielded nothing
+
+        # ---- Summary-style document (e.g. Gemini meeting notes) ----
+        if debug:
+            if start_idx is None:
+                print("    [DEBUG] No 'Transcript' heading found — using summary mode")
+            else:
+                print("    [DEBUG] Transcript section empty — falling back to summary mode")
+
+        # Skip boilerplate lines (Gemini UI chrome, short labels, icons)
+        skip_patterns = [
+            "visit the help center",
+            "you should review gemini",
+            "please provide feedback",
+            "get tips and learn",
+            "suggested next steps",
+            "details weren't produced",
+            "no suggested next steps",
+        ]
+
+        collected: List[str] = []
+        for line in lines:
+            if not line or len(line) < 20:
+                continue
+            lower = line.lower()
+            if any(pat in lower for pat in skip_patterns):
+                continue
+            # Skip lines that are just unicode icons / labels
+            if all(ord(c) > 0xE000 or c.isspace() for c in line):
+                continue
+
+            if speaker_lower:
+                # Include paragraphs that mention the speaker
+                if speaker_lower in lower:
+                    collected.append(line)
+                    if debug:
+                        print(f"    [DEBUG] matched: {line[:80]}...")
+            else:
+                collected.append(line)
+
+        if debug:
+            print(f"    [DEBUG] Collected {len(collected)} paragraphs (summary mode) for speaker '{speaker}'")
+
+        if speaker_lower and not collected:
+            return ""
+
+        return "\n".join(collected)
+
+    def _parse_transcript_lines(
+        self,
+        working_lines: List[str],
+        speaker: Optional[str],
+        speaker_lower: Optional[str],
+        debug: bool,
+    ) -> str:
+        """Parse speaker-labelled transcript lines.
+
+        Returns the joined text for the target speaker, or all text if no
+        speaker filter is set.  Returns an empty string when nothing matches.
+        """
+        if not working_lines:
+            return ""
+
+        collected: List[str] = []
+        pending_speaker = False
+        bullet_chars = "•*-–—\u2022\u25CF"
+        bullet_class = re.escape(bullet_chars)
+
+        for raw_line in working_lines:
+            if debug:
+                print(f"    [DEBUG] raw: {raw_line!r}")
+
+            # --- Handle tab-separated table rows (e.g. "Speaker\tText") ---
+            if "\t" in raw_line:
+                parts = [p.strip() for p in raw_line.split("\t") if p.strip()]
+                if speaker_lower and parts:
+                    for i, part in enumerate(parts):
+                        cell_clean = re.sub(
+                            rf"^[\s{bullet_class}]+", "", part
+                        ).strip("\u200b\ufeff \t")
+                        if cell_clean.lower() == speaker_lower:
+                            content_cells = [
+                                p.strip() for p in parts[i + 1:] if p.strip()
+                            ]
+                            if content_cells:
+                                collected.append(" ".join(content_cells))
+                            else:
+                                pending_speaker = True
+                            break
+                elif not speaker_lower:
+                    collected.append(" ".join(parts))
+                continue
+
+            cleaned = re.sub(rf"^[\s{bullet_class}]+", "", raw_line).strip("\u200b\ufeff \t")
+            if not cleaned:
+                continue
+
+            if speaker_lower:
+                match = re.match(
+                    rf"^(?P<name>{re.escape(speaker)})\s*[:\-–—]\s*(?P<content>.+)$",
+                    cleaned,
+                    re.IGNORECASE,
+                )
+                if match:
+                    content = match.group("content").strip()
+                    if content:
+                        collected.append(content)
+                    pending_speaker = False
+                    continue
+
+                if cleaned.lower() == speaker_lower:
+                    pending_speaker = True
+                    continue
+
+                if pending_speaker:
+                    collected.append(cleaned)
+                    pending_speaker = False
+            else:
+                collected.append(cleaned)
+
+        if debug:
+            print(f"    [DEBUG] Collected {len(collected)} lines (transcript mode) for speaker '{speaker}'")
+
+        if speaker_lower and not collected:
+            return ""
+
+        return "\n".join(collected)
+
+    def upload_outputs_to_drive(self, file_paths: List[Path], folder_id: str) -> None:
+        """Upload generated files to a Google Drive folder."""
+        if not file_paths:
+            print("No files to upload to Google Drive.")
+            return
+
+        try:
+            from googleapiclient.discovery import build
+            from googleapiclient.http import MediaFileUpload
+        except ImportError as exc:
+            raise RuntimeError(
+                "Google API client libraries are not installed. Please run "
+                "`pip install -r requirements.txt` to enable Google Drive upload support."
+            ) from exc
+
+        creds = self._get_google_credentials()
+        drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+        import mimetypes
+
+        def _guess_mime_type(path: Path) -> str:
+            mime, _ = mimetypes.guess_type(path.name)
+            if mime:
+                return mime
+            if path.suffix.lower() in {'.md', '.markdown'}:
+                return "text/markdown"
+            if path.suffix.lower() == '.json':
+                return "application/json"
+            return "application/octet-stream"
+
+        print(f"\nUploading outputs to Google Drive folder {folder_id}...")
+
+        for path in file_paths:
+            if not path.exists():
+                print(f"  ⚠️ Skipping missing file: {path}")
+                continue
+
+            mime_type = _guess_mime_type(path)
+            media = MediaFileUpload(str(path), mimetype=mime_type, resumable=False)
+            metadata = {"name": path.name, "parents": [folder_id]}
+
+            try:
+                drive_service.files().create(body=metadata, media_body=media, fields="id").execute()
+                print(f"  ✓ Uploaded: {path.name}")
+            except Exception as exc:
+                print(f"  ❌ Failed to upload {path.name}: {exc}")
+
+        print("Done uploading to Google Drive.")
 
     def analyze_writing_style(self, documents: List[Dict], brand_info: Dict = None) -> Dict:
         """Analyze writing style from documents using AI"""
@@ -331,11 +743,24 @@ Be thorough and specific. This analysis will be used to create a writing style g
         """Generate a writing style prompt from the analysis"""
         print("\nGenerating writing style prompt...")
 
+        analysis_snapshot = {
+            "metadata": analysis.get("metadata", {}),
+            "documents": [
+                {
+                    "name": doc.get("name"),
+                    "path": doc.get("path"),
+                    "word_count": doc.get("size"),
+                }
+                for doc in analysis.get("documents", [])
+            ],
+            "analysis_summary": analysis.get("analysis", ""),
+        }
+
         prompt = f"""Based on this detailed writing style analysis, create a comprehensive writing style prompt that can be used to train AI models to write in this style.
 
 ## ANALYSIS DATA
 
-{json.dumps(analysis, indent=2)}
+{json.dumps(analysis_snapshot, indent=2)}
 
 ---
 
@@ -395,10 +820,13 @@ Make it actionable, specific, and filled with examples from the analysis."""
         print("\nSaving outputs...")
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
+        generated_files: List[Path] = []
+
         # Save raw analysis data
         analysis_file = self.output_dir / f"analysis_data_{timestamp}.json"
         with open(analysis_file, 'w') as f:
             json.dump(analysis, f, indent=2)
+        generated_files.append(analysis_file)
         print(f"✓ Saved analysis data: {analysis_file.name}")
 
         # Save analysis markdown
@@ -410,6 +838,7 @@ Make it actionable, specific, and filled with examples from the analysis."""
             f.write(f"**Total Words:** {analysis['metadata']['total_words']:,}\n\n")
             f.write("---\n\n")
             f.write(analysis['analysis'])
+        generated_files.append(analysis_md)
         print(f"✓ Saved analysis: {analysis_md.name}")
 
         # Save style prompt
@@ -420,6 +849,7 @@ Make it actionable, specific, and filled with examples from the analysis."""
             f.write(f"**Based on:** {analysis['metadata']['document_count']} documents (~{analysis['metadata']['total_words']:,} words)\n\n")
             f.write("---\n\n")
             f.write(style_prompt)
+        generated_files.append(prompt_file)
         print(f"✓ Saved style prompt: {prompt_file.name}")
 
         # Create index file
@@ -440,9 +870,12 @@ Make it actionable, specific, and filled with examples from the analysis."""
                 f.write(f"- **{doc['name']}** ({doc['size']:,} words)\n")
             f.write(f"\n## How to Use\n\n")
             f.write(f"Copy the contents of `{prompt_file.name}` and paste it into your AI tool (ChatGPT, Claude, etc.) before asking it to write content.\n")
+        generated_files.append(index_file)
         print(f"✓ Saved index: {index_file.name}")
 
         print(f"\n✅ All outputs saved to: {self.output_dir}")
+
+        return generated_files
 
 
 def main():
@@ -478,9 +911,21 @@ Examples:
     )
 
     parser.add_argument(
+        '--drive-output',
+        type=str,
+        help='Google Drive folder ID to upload generated outputs'
+    )
+
+    parser.add_argument(
         '--output',
         type=str,
         help='Output directory for generated files (default: ./output)'
+    )
+
+    parser.add_argument(
+        '--speaker',
+        type=str,
+        help='Name of the speaker to focus on within the transcript section (optional)'
     )
 
     parser.add_argument(
@@ -500,7 +945,7 @@ Examples:
 
     try:
         # Initialize analyzer
-        analyzer = WritingStyleAnalyzer(output_dir=args.output)
+        analyzer = WritingStyleAnalyzer(output_dir=args.output, speaker_name=args.speaker)
 
         # Read brand information if provided
         brand_info = None
@@ -528,13 +973,19 @@ Examples:
         style_prompt = analyzer.generate_style_prompt(analysis)
 
         # Save outputs
-        analyzer.save_outputs(analysis, style_prompt)
+        generated_files = analyzer.save_outputs(analysis, style_prompt)
+
+        if args.drive_output:
+            analyzer.upload_outputs_to_drive(generated_files, args.drive_output)
 
         print("\n🎉 Success! Your writing style analysis is complete.")
         print(f"\nNext steps:")
         print(f"1. Open the output directory: {analyzer.output_dir}")
         print(f"2. Read README.md for an overview")
         print(f"3. Use the AI_WRITING_STYLE_PROMPT_*.md file with your AI tool")
+
+        if args.drive_output:
+            print(f"4. Uploaded outputs are also available in Drive folder: {args.drive_output}")
 
         return 0
 
