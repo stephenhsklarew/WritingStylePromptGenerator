@@ -15,5 +15,9 @@ google-api-python-client==2.149.0
 PyPDF2>=3.0.0          # For PDF files
 python-docx>=0.8.11    # For Word documents (.doc, .docx)
 
+# URL fetching & article extraction (optional, only if using --urls option)
+requests>=2.31.0
+trafilatura>=1.6.0
+
 # Utility libraries
 rich==13.7.0           # For better CLI output (optional)

@@ -105,6 +105,54 @@ class WritingStyleAnalyzer:
         print(f"✓ Read {len(documents)} documents from local path")
         return documents
 
+    def read_url_documents(self, urls: List[str]) -> List[Dict]:
+        """Fetch and extract article content from public URLs."""
+        try:
+            import requests
+            import trafilatura
+        except ImportError as exc:
+            raise RuntimeError(
+                "requests and trafilatura are not installed. Please run "
+                "`pip install requests trafilatura` to enable --urls support."
+            ) from exc
+
+        documents = []
+        for url in urls:
+            print(f"  → Fetching: {url}")
+            try:
+                response = requests.get(url, timeout=30, headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; WritingStyleAnalyzer/1.0)"
+                })
+                response.raise_for_status()
+            except Exception as e:
+                print(f"    ⚠️ Failed to fetch {url}: {e}")
+                continue
+
+            html = response.text
+            content = trafilatura.extract(html, include_comments=False, include_tables=False)
+            if not content:
+                print(f"    ⚠️ Could not extract article text from {url}")
+                continue
+
+            # Try to get a readable document name from trafilatura metadata
+            metadata = trafilatura.extract_metadata(html)
+            if metadata and metadata.title:
+                name = metadata.title
+            else:
+                # Fall back to last meaningful URL segment
+                name = url.rstrip("/").split("/")[-1] or url
+
+            documents.append({
+                "name": name,
+                "path": url,
+                "content": content,
+                "size": len(content.split()),
+            })
+            print(f"    ✓ Extracted {len(content.split()):,} words: {name}")
+
+        print(f"✓ Read {len(documents)} documents from URLs")
+        return documents
+
     def _read_local_file(self, file_path: Path) -> Optional[str]:
         """Read content from a local file"""
         try:
@@ -237,6 +285,7 @@ class WritingStyleAnalyzer:
 
         scopes = [
             "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/drive.file",
             "https://www.googleapis.com/auth/documents.readonly",
         ]
 
@@ -893,6 +942,9 @@ Examples:
   # Specify output directory
   python writing_style_analyzer.py --local ~/Documents/Articles --output ~/Desktop/analysis
 
+  # Analyze public URLs
+  python writing_style_analyzer.py --urls https://example.com/article1 https://example.com/article2
+
   # Include brand information
   python writing_style_analyzer.py --local ~/Documents/Articles --brand brand_info.json
 """
@@ -911,9 +963,16 @@ Examples:
     )
 
     parser.add_argument(
+        '--urls',
+        nargs='+',
+        help='One or more public URLs to fetch as writing samples'
+    )
+
+    parser.add_argument(
         '--drive-output',
         type=str,
-        help='Google Drive folder ID to upload generated outputs'
+        default=os.getenv('DRIVE_OUTPUT_FOLDER'),
+        help='Google Drive folder ID to upload generated outputs (default: DRIVE_OUTPUT_FOLDER env var)'
     )
 
     parser.add_argument(
@@ -937,11 +996,11 @@ Examples:
     args = parser.parse_args()
 
     # Validate inputs
-    if not args.local and not args.drive:
-        parser.error("Must specify either --local or --drive")
-
-    if args.local and args.drive:
-        parser.error("Specify only one of --local or --drive")
+    source_count = sum(1 for src in [args.local, args.drive, args.urls] if src)
+    if source_count == 0:
+        parser.error("Must specify one of --local, --drive, or --urls")
+    if source_count > 1:
+        parser.error("Specify only one of --local, --drive, or --urls")
 
     try:
         # Initialize analyzer
@@ -958,6 +1017,9 @@ Examples:
         if args.local:
             print(f"\nReading documents from local path: {args.local}")
             documents = analyzer.read_local_documents(args.local)
+        elif args.urls:
+            print(f"\nFetching documents from {len(args.urls)} URLs...")
+            documents = analyzer.read_url_documents(args.urls)
         else:
             print(f"\nReading documents from Google Drive folder: {args.drive}")
             documents = analyzer.read_google_drive_documents(args.drive)
